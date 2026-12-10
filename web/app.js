@@ -17,13 +17,13 @@ const bins={
 const common={bottle:'Flasche',person:'Person',cup:'Becher / Tasse',bowl:'Schüssel',banana:'Banane',apple:'Apfel',orange:'Orange',chair:'Stuhl',book:'Buch','cell phone':'Mobiltelefon'};
 let lang='de';try{lang=localStorage.getItem('waste-lang')||'de';}catch{}if(!words[lang])lang='de';
 let config,manifest,model,loading,stream,source,mode,photoURL,busy=false,epoch=0,previous=null,count=0,last=0;
-let phase='idle',resultSize=null;
+let phase='idle',resultSize=null,modelImage=null;
 let state='ready',status='',error='',item=null;const diagnostics={};
 // Mobile scanning behaviour
 Object.assign(words.de,{modelLoading:'Modell lädt …',retryModel:'Modell erneut laden',classify:'CLASSIFY',continue:'Weiter',processing:'Bild wird ausgewertet …',captureReady:'Gegenstand ausrichten und CLASSIFY drücken.',finished:'Auswertung abgeschlossen.',noItem:'Kein eindeutiger Gegenstand erkannt',inferError:'Auswertung fehlgeschlagen. Weiter drücken und erneut versuchen.'});
 Object.assign(words.en,{modelLoading:'Loading model …',retryModel:'Retry model loading',classify:'CLASSIFY',continue:'Continue',processing:'Classifying captured image …',captureReady:'Frame one item, then press CLASSIFY.',finished:'Analysis complete.',noItem:'No clear object detected',inferError:'Analysis failed. Press Continue and try again.'});
 // Build identification start
-const APP_BUILD={"version": "0.7.3", "build": "35.1-8d53451", "builtAt": "2026-11-02 13:52 UTC"};
+const APP_BUILD={"version": "0.7.4", "build": "local.1-local", "builtAt": "2026-12-10 14:15 UTC"};
 function renderVersion(){
  const size=manifest?.inputSize;
  const modelInfo=size ? `${manifest.architecture || "YOLO detector"} · ${manifest.model} · ${size}×${size}${manifest.end2end ? " · End-to-end" : ""}` : (lang==='de'?'Modell noch nicht geladen':'Model not loaded yet');
@@ -69,6 +69,64 @@ function render(){
 function setStatus(key,e=''){status=key;error=e;render();}
 function reset(){previous=null;count=0;item=null;state='search';const c=$('overlay');c.getContext('2d').clearRect(0,0,c.width,c.height);render();}
 async function json(path){const r=await fetch(path);if(!r.ok)throw Error(`${path}: HTTP ${r.status}`);return r.json();}
+
+// Colour profile start
+// OpenCV (training, Ultralytics reference inference) reads the stored JPEG/PNG numbers and IGNORES embedded colour
+// profiles. Browsers CONVERT profiled images (iPhone photos are tagged Display-P3) to sRGB, which changes the numbers the
+// model sees. The model input is therefore taken from a copy of the file WITHOUT its colour-profile metadata; the photo
+// shown to the user is untouched and EXIF (orientation) is kept.
+const PNG_COLOUR_CHUNKS=new Set(['iCCP','gAMA','cHRM','sRGB','cICP']);
+const asciiAt=(bytes,from,to)=>String.fromCharCode(...bytes.subarray(from,to));
+function joinBytes(parts){
+ const out=new Uint8Array(parts.reduce((n,p)=>n+p.length,0));let offset=0;
+ for(const p of parts){out.set(p,offset);offset+=p.length;}
+ return out;
+}
+// Returns the bytes without colour-profile metadata, or null when there is nothing to remove, the format is not
+// handled or the file looks malformed (the caller then simply keeps the original).
+function stripColorProfile(bytes){
+ if(bytes.length>12&&bytes[0]===0xFF&&bytes[1]===0xD8){ // JPEG: drop APP2 "ICC_PROFILE" segments
+  const parts=[bytes.subarray(0,2)];let i=2,removed=false;
+  while(i+4<=bytes.length){
+   if(bytes[i]!==0xFF)return null;
+   const marker=bytes[i+1];
+   if(marker===0xDA){parts.push(bytes.subarray(i));i=-1;break;} // start of scan: image data follows verbatim
+   if(marker===0xD8||marker===0x01||(marker>=0xD0&&marker<=0xD7)){parts.push(bytes.subarray(i,i+2));i+=2;continue;}
+   const length=(bytes[i+2]<<8)|bytes[i+3];
+   if(length<2||i+2+length>bytes.length)return null;
+   if(marker===0xE2&&length>=16&&asciiAt(bytes,i+4,i+16)==='ICC_PROFILE\0')removed=true;
+   else parts.push(bytes.subarray(i,i+2+length));
+   i+=2+length;
+  }
+  return i===-1&&removed?joinBytes(parts):null;
+ }
+ if(bytes.length>20&&bytes[0]===0x89&&asciiAt(bytes,1,4)==='PNG'){ // PNG: drop iCCP/gAMA/cHRM/sRGB/cICP chunks
+  const parts=[bytes.subarray(0,8)];let i=8,removed=false;
+  while(i+12<=bytes.length){
+   const length=((bytes[i]<<24)|(bytes[i+1]<<16)|(bytes[i+2]<<8)|bytes[i+3])>>>0;
+   if(i+12+length>bytes.length)return null;
+   if(PNG_COLOUR_CHUNKS.has(asciiAt(bytes,i+4,i+8)))removed=true;
+   else parts.push(bytes.subarray(i,i+12+length));
+   i+=12+length;
+  }
+  return i===bytes.length&&removed?joinBytes(parts):null;
+ }
+ return null;
+}
+// Decode the profile-free copy of a chosen photo. Returns null when the file has no profile (or anything looks off), in
+// which case the photo as the browser decoded it is used. The copy must have the same size (after EXIF rotation).
+async function profileFreeImage(file,reference){
+ try{
+  const bytes=stripColorProfile(new Uint8Array(await file.arrayBuffer()));
+  if(!bytes)return null;
+  const url=URL.createObjectURL(new Blob([bytes],{type:file.type}));
+  const img=new Image();img.src=url;
+  try{await img.decode();}catch{URL.revokeObjectURL(url);return null;}
+  if(img.naturalWidth!==reference.naturalWidth||img.naturalHeight!==reference.naturalHeight){URL.revokeObjectURL(url);return null;}
+  return {img,release(){URL.revokeObjectURL(url);img.src='';}};
+ }catch{return null;}
+}
+// Colour profile end
 
 // Pinned loader 0.0.55 checks full GPU delegation before selecting WebGPU.
 const LITERT_WASM='https://cdn.jsdelivr.net/npm/@litertjs/core@2.5.3/wasm/';
@@ -241,22 +299,26 @@ async function preparePreview(token=epoch){
   if(token===epoch&&source&&phase==='preview')setStatus('modelError',String(e.message||e));
  }
 }
-function stop(){epoch++;phase='idle';resultSize=null;$('capture').hidden=true;stream?.getTracks().forEach(t=>t.stop());stream=null;source=null;mode=null;$('video').srcObject=null;$('video').hidden=true;$('photo').hidden=true;$('placeholder').hidden=false;$('stop').hidden=true;$('start').hidden=false;reset();state='ready';setStatus('stopped');}
+function stop(){epoch++;phase='idle';resultSize=null;modelImage?.release();modelImage=null;delete diagnostics.colourProfile;delete diagnostics.camera;$('capture').hidden=true;stream?.getTracks().forEach(t=>t.stop());stream=null;source=null;mode=null;$('video').srcObject=null;$('video').hidden=true;$('photo').hidden=true;$('placeholder').hidden=false;$('stop').hidden=true;$('start').hidden=false;reset();state='ready';setStatus('stopped');}
 $('stop').onclick=stop;
 $('start').onclick=async()=>{
  stop();const token=epoch;$('start').disabled=true;
  try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera unavailable');
- const next=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{exact:'environment'},width:{ideal:1280},height:{ideal:720}}});
+ const next=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{exact:'environment'},width:{ideal:1920},height:{ideal:1440}}});
  if(token!==epoch){next.getTracks().forEach(t=>t.stop());return;}
  if(next.getVideoTracks()[0]?.getSettings().facingMode==='user'){next.getTracks().forEach(t=>t.stop());throw Error('Rear camera required');}
  stream=next;$('video').srcObject=next;await $('video').play();if(token!==epoch)return;
+ {const t=next.getVideoTracks()[0]?.getSettings?.()||{};diagnostics.camera={requested:'4:3, up to 1920x1440',delivered:`${t.width}x${t.height}`};}
  source=$('video');mode='camera';phase='preview';$('video').hidden=false;$('placeholder').hidden=true;$('stop').hidden=false;$('start').hidden=true;
  }catch(e){if(token===epoch){stop();setStatus('cameraError',e.message);}return;}finally{$('start').disabled=false;}
  if(token===epoch)void preparePreview(token);
 };
 $('image').onchange=async()=>{
  const file=$('image').files[0];if(!file)return;stop();const token=epoch;if(photoURL)URL.revokeObjectURL(photoURL);photoURL=URL.createObjectURL(file);
- try{$('photo').src=photoURL;await $('photo').decode();if(token!==epoch)return;source=$('photo');mode='photo';phase='preview';$('photo').hidden=false;$('placeholder').hidden=true;}
+ try{$('photo').src=photoURL;await $('photo').decode();if(token!==epoch)return;
+  const plain=await profileFreeImage(file,$('photo'));if(token!==epoch){plain?.release();return;}
+  modelImage=plain;diagnostics.colourProfile=plain?'removed for model input (OpenCV/Ultralytics ignore it)':'none present or format not handled';
+  source=$('photo');mode='photo';phase='preview';$('photo').hidden=false;$('placeholder').hidden=true;}
  catch(e){setStatus('imageError',e.message);return;}
  if(token===epoch)void preparePreview(token);$('image').value='';
 };
@@ -271,7 +333,8 @@ $('classify').onclick=async()=>{
  busy=true;phase='processing';item=null;error='';state='processing';status='processing';
  const capture=$('capture');
  try{
-  capture.width=w;capture.height=h;capture.getContext('2d').drawImage(src,0,0,w,h);
+  const modelSource=mode==='photo'&&modelImage?modelImage.img:src;
+  capture.width=w;capture.height=h;capture.getContext('2d').drawImage(modelSource,0,0,w,h);
   // Keep an uploaded photo on the same display element in every phase.
   capture.hidden=mode==='photo';$('video').hidden=mode!=='camera';$('photo').hidden=mode!=='photo';
   diagnostics.captureWidth=w;diagnostics.captureHeight=h;

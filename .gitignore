@@ -8,3 +8,10 @@
 # Ignore the Data folder
 Data/
 combined_split_lists/
+
+# Test and CI work folders
+/build/
+/node_modules/
+
+# CI needs the pinned test requirements (*.txt is ignored above)
+!scripts/requirements*.txt

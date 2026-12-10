@@ -60,6 +60,7 @@ try{
  await page.waitForFunction(()=>document.querySelector('#status').classList.contains('error'));
  const requests=await page.evaluate(()=>window.requests);
  assert.equal(requests.length,1);assert.deepEqual(requests[0].video.facingMode,{exact:'environment'});
+ assert.deepEqual([requests[0].video.width,requests[0].video.height],[{ideal:1920},{ideal:1440}],'Camera must request the 4:3 format of the training photos');
  await page.locator('#language').click();assert.equal(await page.locator('#start').textContent(),'Start rear camera');
  await page.reload();assert.equal(await page.locator('#start').textContent(),'Start rear camera');
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
